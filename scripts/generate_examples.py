@@ -11,10 +11,12 @@ from __future__ import annotations
 import json
 import re
 import tomllib
+from html import escape
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "data" / "source"
+SITE_URL = "https://majiayu000.github.io/awesome-goal-prompts/"
 
 
 def load_categories() -> dict[str, dict[str, object]]:
@@ -193,6 +195,10 @@ MARKER_PATTERN = re.compile(
     r"<!-- generated:(\w+)-start -->(.*?)<!-- generated:\1-end -->",
     re.DOTALL,
 )
+JSON_LD_PATTERN = re.compile(
+    r'(<script type="application/ld\+json">)(.*?)(</script>)',
+    re.DOTALL,
+)
 
 
 def replace_markers(text: str, sections: dict[str, str]) -> str:
@@ -240,6 +246,110 @@ def build_total_section(entries: list[dict[str, str | None]]) -> str:
     return f"**{len(entries)}**"
 
 
+def source_backed_count(entries: list[dict[str, str | None]]) -> int:
+    return sum(1 for entry in entries if entry["origin"] == "source-backed")
+
+
+def replace_meta_content(text: str, label: str, pattern: str, content: str) -> str:
+    replacement = escape(content, quote=True)
+    result, count = re.subn(
+        pattern,
+        lambda match: f"{match.group(1)}{replacement}{match.group(2)}",
+        text,
+        count=1,
+    )
+    if count != 1:
+        raise SystemExit(f"docs/index.html missing generated metadata target: {label}")
+    return result
+
+
+def build_item_list(entries: list[dict[str, str | None]]) -> list[dict[str, object]]:
+    return [
+        {
+            "@type": "ListItem",
+            "position": position,
+            "url": f"{SITE_URL}#{entry['slug']}",
+            "name": entry["title"],
+            "description": entry["intent"],
+        }
+        for position, entry in enumerate(entries, start=1)
+    ]
+
+
+def build_catalog_json_ld(existing_json_ld: str, entries: list[dict[str, str | None]]) -> str:
+    payload = json.loads(existing_json_ld)
+    graph = payload.get("@graph")
+    if not isinstance(graph, list):
+        raise SystemExit("docs/index.html JSON-LD missing @graph")
+
+    dataset = next(
+        (node for node in graph if isinstance(node, dict) and node.get("@type") == "Dataset"),
+        None,
+    )
+    item_list = next(
+        (node for node in graph if isinstance(node, dict) and node.get("@type") == "ItemList"),
+        None,
+    )
+    if dataset is None:
+        raise SystemExit("docs/index.html JSON-LD missing Dataset node")
+    if item_list is None:
+        raise SystemExit("docs/index.html JSON-LD missing ItemList node")
+
+    total = len(entries)
+    sourced = source_backed_count(entries)
+    dataset["description"] = (
+        f"{total} runnable /goal task contracts for coding agents, including {sourced} "
+        "source-backed examples from official docs, GitHub threads, tutorials, forum posts, and tool READMEs."
+    )
+    item_list["description"] = f"All {total} task contracts in the Awesome Goal Prompts catalog."
+    item_list["numberOfItems"] = total
+    item_list["itemListElement"] = build_item_list(entries)
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+
+
+def update_index_html(index_text: str, entries: list[dict[str, str | None]]) -> str:
+    total = len(entries)
+    og_description = (
+        f"A searchable catalog of {total} runnable /goal task contracts for coding agents. "
+        "One goal, real context, hard constraints, verifiable proof, stop rules."
+    )
+    twitter_description = f"A searchable catalog of {total} runnable /goal task contracts for coding agents."
+    image_alt = f"The Contract Codex — a catalog of {total} runnable goal contracts for coding agents."
+
+    index_text = replace_meta_content(
+        index_text,
+        "og:description",
+        r'(<meta property="og:description" content=")[^"]*(">)',
+        og_description,
+    )
+    index_text = replace_meta_content(
+        index_text,
+        "og:image:alt",
+        r'(<meta property="og:image:alt" content=")[^"]*(">)',
+        image_alt,
+    )
+    index_text = replace_meta_content(
+        index_text,
+        "twitter:description",
+        r'(<meta name="twitter:description" content=")[^"]*(">)',
+        twitter_description,
+    )
+    index_text = replace_meta_content(
+        index_text,
+        "twitter:image:alt",
+        r'(<meta name="twitter:image:alt" content=")[^"]*(">)',
+        image_alt,
+    )
+
+    def replace_json_ld(match: re.Match[str]) -> str:
+        return f"{match.group(1)}{build_catalog_json_ld(match.group(2), entries)}{match.group(3)}"
+
+    index_text, count = JSON_LD_PATTERN.subn(replace_json_ld, index_text, count=1)
+    if count != 1:
+        raise SystemExit("docs/index.html missing JSON-LD script")
+    return index_text
+
+
 def main() -> None:
     categories = load_categories()
     recipes = load_recipes()
@@ -257,6 +367,10 @@ def main() -> None:
     (ROOT / "docs" / "examples.json").write_text(examples_json, encoding="utf-8")
     (ROOT / "data" / "recipes.json").write_text(recipes_json, encoding="utf-8")
     (ROOT / "docs" / "recipes.json").write_text(recipes_json, encoding="utf-8")
+
+    index_path = ROOT / "docs" / "index.html"
+    index_text = index_path.read_text(encoding="utf-8")
+    index_path.write_text(update_index_html(index_text, entries), encoding="utf-8")
 
     readme_path = ROOT / "README.md"
     readme_text = readme_path.read_text(encoding="utf-8")
